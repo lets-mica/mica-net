@@ -250,6 +250,86 @@ class HttpRouterTest {
 		});
 	}
 
+	// ==================== 路径规范化测试（认证绕过回归） ====================
+
+	/**
+	 * 路由匹配按段进行（跳过空段），过滤器匹配按原始字符串进行，
+	 * 两者视图不一致时，"//api/admin/users" 这类等价路径能命中路由却跳过鉴权过滤器。
+	 * 这里覆盖各种等价写法，全部都必须被过滤器拦住。
+	 */
+	@Test
+	void testFilterNotBypassedByEquivalentPaths() throws Exception {
+		router.filter("/api/admin/**", (request, chain) -> {
+			HttpResponse resp = new HttpResponse(request);
+			resp.setStatus(HttpResponseStatus.C401);
+			resp.setBody("unauthorized".getBytes());
+			return resp;
+		});
+		router.get("/api/admin/users", request -> ok("secret"));
+
+		String[] equivalentPaths = {
+				"/api/admin/users",
+				"//api/admin/users",
+				"/api//admin/users",
+				"/api/admin//users",
+				"//api//admin//users",
+				"/api/admin/users/",
+				"//api/admin/users/"
+		};
+		for (String path : equivalentPaths) {
+			HttpResponse resp = router.handler(createGetRequest(path));
+			assertEquals(HttpResponseStatus.C401, resp.getStatus(),
+					"路径 " + path + " 不应绕过鉴权过滤器");
+		}
+	}
+
+	/**
+	 * 精确路径的过滤器同样不能被等价路径绕过。
+	 */
+	@Test
+	void testExactPathFilterNotBypassedByEquivalentPaths() throws Exception {
+		router.filter("/api/admin/users", (request, chain) -> {
+			HttpResponse resp = new HttpResponse(request);
+			resp.setStatus(HttpResponseStatus.C401);
+			resp.setBody("unauthorized".getBytes());
+			return resp;
+		});
+		router.get("/api/admin/users", request -> ok("secret"));
+
+		String[] equivalentPaths = {
+				"/api/admin/users",
+				"//api/admin/users",
+				"/api//admin/users",
+				"/api/admin/users/"
+		};
+		for (String path : equivalentPaths) {
+			HttpResponse resp = router.handler(createGetRequest(path));
+			assertEquals(HttpResponseStatus.C401, resp.getStatus(),
+					"路径 " + path + " 不应绕过精确路径的鉴权过滤器");
+		}
+	}
+
+	/**
+	 * 单层通配过滤器也不能被等价路径绕过。
+	 */
+	@Test
+	void testSingleLevelFilterNotBypassedByEquivalentPaths() throws Exception {
+		router.filter("/api/*", (request, chain) -> {
+			HttpResponse resp = new HttpResponse(request);
+			resp.setStatus(HttpResponseStatus.C401);
+			resp.setBody("unauthorized".getBytes());
+			return resp;
+		});
+		router.get("/api/users", request -> ok("secret"));
+
+		String[] equivalentPaths = {"/api/users", "//api/users", "/api//users"};
+		for (String path : equivalentPaths) {
+			HttpResponse resp = router.handler(createGetRequest(path));
+			assertEquals(HttpResponseStatus.C401, resp.getStatus(),
+					"路径 " + path + " 不应绕过单层通配的鉴权过滤器");
+		}
+	}
+
 	// ==================== 辅助方法 ====================
 
 	private HttpResponse ok(String body) {

@@ -223,6 +223,30 @@ public class WsSessionContext {
 	private volatile boolean isHandshaked = false;
 
 	/**
+	 * 握手是否已被拒绝。
+	 * <p>
+	 * 业务层拒绝握手（返回非 101 或 null）后置位。
+	 * 此时连接即将断开，但同一 TCP 报文里可能还跟着攻击者管线化发送的 WS 帧，
+	 * 解码端据此丢弃后续数据，确保这些帧不会被派发给业务。
+	 * </p>
+	 */
+	private volatile boolean handshakeFailed = false;
+
+	/**
+	 * 是否已经收到握手请求。
+	 * <p>
+	 * 握手请求解码成功、但业务层还没给出结论（{@link #isHandshaked()} 与
+	 * {@link #isHandshakeFailed()} 都为 false）时为 true。
+	 * <p>
+	 * 这个中间态是必需的：{@code PacketHandlerMode.QUEUE} 下握手包是异步交给
+	 * {@code HandlerRunnable} 处理的，业务结论产生前解码循环可能已经读到同一报文里
+	 * 管线化发送的后续帧。此时既不能按「未握手」去重新解析握手请求（会拿到垃圾数据），
+	 * 也不能按「已握手」去解码帧（会绕过鉴权），只能原样保留缓冲等业务结论。
+	 * </p>
+	 */
+	private volatile boolean handshakeReceived = false;
+
+	/**
 	 * 分片消息已接收的内容
 	 */
 	private byte[] fragmentBuffer = null;
@@ -322,6 +346,34 @@ public class WsSessionContext {
 	 */
 	public void setHandshaked(boolean isHandshaked) {
 		this.isHandshaked = isHandshaked;
+	}
+
+	/**
+	 * @return 握手是否已被业务层拒绝
+	 */
+	public boolean isHandshakeFailed() {
+		return handshakeFailed;
+	}
+
+	/**
+	 * @param handshakeFailed 握手是否已被业务层拒绝
+	 */
+	public void setHandshakeFailed(boolean handshakeFailed) {
+		this.handshakeFailed = handshakeFailed;
+	}
+
+	/**
+	 * @return 是否已经收到握手请求
+	 */
+	public boolean isHandshakeReceived() {
+		return handshakeReceived;
+	}
+
+	/**
+	 * @param handshakeReceived 是否已经收到握手请求
+	 */
+	public void setHandshakeReceived(boolean handshakeReceived) {
+		this.handshakeReceived = handshakeReceived;
 	}
 
 	/**

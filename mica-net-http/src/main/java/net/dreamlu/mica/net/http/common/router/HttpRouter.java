@@ -315,7 +315,10 @@ public class HttpRouter implements HttpRequestHandler {
 	@Override
 	public HttpResponse handler(HttpRequest request) throws Exception {
 		RequestLine requestLine = request.getRequestLine();
-		String path = requestLine.getPath();
+		// 路由匹配与过滤器匹配必须用同一份规范化路径：
+		// 路由按段匹配（会跳过空段），过滤器按原始字符串匹配，
+		// 两者视图不一致时，"//api/admin/users" 这类等价路径能命中路由却跳过鉴权过滤器。
+		String path = PathUtils.normalizePath(requestLine.getPath());
 		Method method = requestLine.getMethod();
 
 		Map<String, String> params = new HashMap<>();

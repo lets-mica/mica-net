@@ -88,6 +88,15 @@ public class TcpDecodeRunnable extends AbstractDecodeRunnable {
 		// 循环解包（TCP 一次 read 可能包含多个完整包）
 		while (true) {
 			try {
+				// 连接已在关闭中时立即停止解包：
+				// 一次 read 里可能包含多个包，而前一个包的处理（如 WebSocket 握手被业务层拒绝）
+				// 可能已经触发了关闭。此时继续解包并派发，等于在关闭中的连接上继续跑业务逻辑，
+				// 攻击者借管线化发送的后续包仍可能被处理。
+				if (channelContext.isWaitingClose() || channelContext.isClosed() || channelContext.isRemoved()) {
+					log.debug("{}, 连接已关闭，停止解包", channelContext);
+					return;
+				}
+
 				int initPosition = byteBuffer.position();
 				int limit = byteBuffer.limit();
 				int readableLength = limit - initPosition;

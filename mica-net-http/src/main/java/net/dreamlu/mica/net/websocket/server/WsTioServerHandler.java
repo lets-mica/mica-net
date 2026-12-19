@@ -302,6 +302,20 @@ public class WsTioServerHandler implements TioServerHandler {
 	@Override
 	public Packet decode(ByteBuffer buffer, int limit, int position, int readableLength, ChannelContext channelContext) throws TioDecodeException {
 		WsSessionContext wsSessionContext = channelContext.get(WsSessionContext.WS_SESSION_CONTEXT_KEY);
+		// 握手已被业务层拒绝：后续数据一律丢弃。
+		// 攻击者可能把 Upgrade 请求与 WS 帧管线化在同一个 TCP 报文里，
+		// 握手被拒后这些帧绝不能被解码并派发给 onText/onBytes。
+		if (wsSessionContext.isHandshakeFailed()) {
+			buffer.position(limit);
+			return IgnorePacket.INSTANCE;
+		}
+		// 握手请求已收到，但业务层还没给出结论（QUEUE 模式下握手是异步处理的）。
+		// 这时不能解码 WS 帧——业务鉴权尚未通过，帧必须等放行后才能处理；
+		// 也不能重新解析握手请求——那会拿到非 HTTP 数据。
+		// 缓冲区原样保留，等业务结论出来后再继续。
+		if (wsSessionContext.isHandshakeReceived() && !wsSessionContext.isHandshaked()) {
+			return null;
+		}
 		// 尚未握手
 		if (!wsSessionContext.isHandshaked()) {
 			return decodeHandshake(buffer, limit, position, readableLength, channelContext);
@@ -359,10 +373,16 @@ public class WsTioServerHandler implements TioServerHandler {
 		HttpResponse httpResponse = updateWebSocketProtocol(request);
 		wsSessionContext.setHandshakeRequest(request);
 		wsSessionContext.setHandshakeResponse(httpResponse);
-		// 返回 101 表示协议切换成功，后续按 WebSocket 帧解析
-		if (httpResponse.getStatus() == HttpResponseStatus.C101) {
-			wsSessionContext.setHandshaked(true);
-		}
+		// 注意：这里不能提前置 handshaked。
+		// 协议层返回 101 只说明「请求本身是合法的 Upgrade 请求」，
+		// 真正的身份/权限校验在业务层 IWsMsgHandler#handshake 里，
+		// 要到 handleHandshake 才执行。若此处就置位，
+		// 攻击者把 Upgrade 请求与 WS 帧管线化在同一个 TCP 报文里，
+		// 后续帧会在业务鉴权之前被当成已握手帧解码并派发给 onText/onBytes，
+		// 鉴权被完全绕过。
+		// handshaked 改由 handleHandshake 在业务层确认放行后才置位。
+		// 这里只标记「握手请求已收到」，用于区分「还没收到握手」与「已收到但业务未放行」。
+		wsSessionContext.setHandshakeReceived(true);
 
 		WsRequest wsRequestPacket = new WsRequest();
 		wsRequestPacket.setHandShake(true);
@@ -525,6 +545,15 @@ public class WsTioServerHandler implements TioServerHandler {
 			return;
 		}
 
+		// 兜底：握手没通过就不允许处理任何业务帧。
+		// 正常情况下解码端已经拦住了（未握手不会解码成帧），
+		// 这里再挡一层，防止解码与业务处理之间的时序差被利用。
+		WsSessionContext wsSessionContext = channelContext.get(WsSessionContext.WS_SESSION_CONTEXT_KEY);
+		if (!wsSessionContext.isHandshaked()) {
+			log.warn("{}, 握手尚未通过，丢弃 websocket 业务包: {}", channelContext, wsRequest.logstr());
+			return;
+		}
+
 		// 分片消息还没拼装完成，等最后一个分片
 		if (!wsRequest.isWsEof()) {
 			return;
@@ -546,22 +575,28 @@ public class WsTioServerHandler implements TioServerHandler {
 
 		// 握手校验不通过，返回对应的 http 错误响应后断开连接
 		if (httpResponse.getStatus() != HttpResponseStatus.C101) {
+			wsSessionContext.setHandshakeFailed(true);
 			sendHandshakeResponse(channelContext, "websocket 握手失败");
 			return;
 		}
 
 		HttpResponse r = wsMsgHandler.handshake(request, httpResponse, channelContext);
 		if (r == null) {
+			wsSessionContext.setHandshakeFailed(true);
 			Tio.remove(channelContext, "业务层不同意握手");
 			return;
 		}
 		// 业务层也可以用非 101 的响应拒绝握手
 		if (r.getStatus() != HttpResponseStatus.C101) {
+			wsSessionContext.setHandshakeFailed(true);
 			wsSessionContext.setHandshakeResponse(r);
 			sendHandshakeResponse(channelContext, "业务层拒绝握手");
 			return;
 		}
 		wsSessionContext.setHandshakeResponse(r);
+		// 业务层放行，此刻才允许把连接切换为「已握手」状态：
+		// 只有到这一步，身份/权限校验才算真正通过，后续 WS 帧才可以派发给业务。
+		wsSessionContext.setHandshaked(true);
 
 		WsResponse wsResponse = new WsResponse();
 		wsResponse.setHandShake(true);

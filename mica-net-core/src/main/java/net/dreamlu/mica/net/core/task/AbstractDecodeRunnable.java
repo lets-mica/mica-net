@@ -115,6 +115,20 @@ public abstract class AbstractDecodeRunnable extends AbstractQueueRunnable<ByteB
 		this.newReceivedByteBuffer = newReceivedByteBuffer;
 	}
 
+	/**
+	 * 清空处理的队列消息（连接关闭时调用）。
+	 * <p>
+	 * 这里把「下一次解码所需的字节数」一起清掉：该值描述的是当前这条连接的帧结构，
+	 * 连接断开后已经失效。客户端重连时复用同一个连接上下文，残留的门槛会让新连接发来的
+	 * 短帧因「不够旧门槛长度」被判成半包，必须等后续更多数据才解包，首条消息被压住。
+	 * </p>
+	 */
+	@Override
+	public void clearMsgQueue() {
+		super.clearMsgQueue();
+		channelContext.setPacketNeededLength(null);
+	}
+
 	@Override
 	public String toString() {
 		return this.getClass().getSimpleName() + ':' + channelContext.toString();

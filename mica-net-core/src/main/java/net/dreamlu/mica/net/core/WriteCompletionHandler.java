@@ -204,6 +204,7 @@ import java.nio.ByteBuffer;
 import java.nio.channels.CompletionHandler;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -264,6 +265,7 @@ public class WriteCompletionHandler implements CompletionHandler<Long, WriteComp
 	 * <p>流程：
 	 * <ol>
 	 *   <li>更新最后发送时间（{@code latestTimeOfSentByte}）</li>
+	 *   <li>把本段字节数累加到附件上，得到本次发送的累计字节数</li>
 	 *   <li>遍历 buffer 数组，找到首个 {@code hasRemaining()} 的 buffer</li>
 	 *   <li>若有剩余，直接用原数组 + offset/length 参数继续 scatter-write（{@code write(ByteBuffer[], offset, length)}），无额外数组分配</li>
 	 *   <li>若所有 buffer 均无剩余，调用 {@link #handle(long, Throwable, WriteCompletionVo)} 完成统计和业务回调</li>
@@ -281,6 +283,10 @@ public class WriteCompletionHandler implements CompletionHandler<Long, WriteComp
 		if (bytes > 0) {
 			channelContext.stat.latestTimeOfSentByte = System.currentTimeMillis();
 		}
+		// 统计口径：本次发送可能被拆成多段（scatter-write 续写），每个写完成回调只带本段字节数。
+		// 这里把各段字节数累加进附件，等全部写完时按累计值统计；
+		// 否则统计值只剩最后一段，前面几段写出去的字节没被计入。
+		long totalBytes = writeCompletionVo.addWrittenBytes(bytes);
 
 		// scatter-write 续写：找到第一个还有剩余数据的 buffer，继续用 write(ByteBuffer[], offset, length) 发送
 		// 使用 JDK AIO 原生的 offset+length 参数，无需 copy 构建新数组
@@ -299,7 +305,7 @@ public class WriteCompletionHandler implements CompletionHandler<Long, WriteComp
 			}
 		}
 		// 所有 buffer 都发送完毕
-		handle(bytes, null, writeCompletionVo);
+		handle(totalBytes, null, writeCompletionVo);
 	}
 
 	/**
@@ -418,6 +424,17 @@ public class WriteCompletionHandler implements CompletionHandler<Long, WriteComp
 		private int index;
 
 		/**
+		 * 本次发送已写出的字节数（各段累加）。
+		 * <p>
+		 * 一次发送可能分成多段写，每段的写完成回调只带本段字节数，
+		 * 累加后才能统计出本次发送的真实字节数。
+		 * 用 {@link AtomicLong} 是因为同一个附件对象会被多个写完成回调先后看到，
+		 * 累加与读取必须线程安全。
+		 * </p>
+		 */
+		private final AtomicLong writtenBytes = new AtomicLong(0L);
+
+		/**
 		 * 构造写完成附加对象
 		 *
 		 * @param buffers ByteBuffer 数组（不允许为 null 或空数组）
@@ -427,6 +444,16 @@ public class WriteCompletionHandler implements CompletionHandler<Long, WriteComp
 			this.buffers = buffers;
 			this.obj = obj;
 			this.index = 0;
+		}
+
+		/**
+		 * 累加本段写出的字节数
+		 *
+		 * @param bytes 本段写出的字节数
+		 * @return 累加后的本次发送总字节数
+		 */
+		long addWrittenBytes(long bytes) {
+			return writtenBytes.addAndGet(bytes);
 		}
 	}
 

@@ -37,7 +37,10 @@ public class UdpServerChannel implements UdpChannel {
 	private final InetSocketAddress remote;
 	private final AtomicBoolean running;
 	private final SendOffer sendOffer;
-	private final Consumer<InetSocketAddress> onClosed;
+	/**
+	 * 本通道关闭时的回调（回传通道自身，便于调用方按身份删除自己）
+	 */
+	private final Consumer<UdpServerChannel> onClosed;
 	private final AtomicLong droppedSendCount = new AtomicLong();
 	private final ConcurrentLinkedQueue<Runnable> serialTasks = new ConcurrentLinkedQueue<>();
 	private final AtomicBoolean serialScheduled = new AtomicBoolean(false);
@@ -49,7 +52,7 @@ public class UdpServerChannel implements UdpChannel {
 					 InetSocketAddress remote,
 					 AtomicBoolean running,
 					 SendOffer sendOffer,
-					 Consumer<InetSocketAddress> onClosed) {
+					 Consumer<UdpServerChannel> onClosed) {
 		this.config = config;
 		this.handler = handler;
 		this.remote = remote;
@@ -148,7 +151,8 @@ public class UdpServerChannel implements UdpChannel {
 		if (!closed.compareAndSet(false, true)) {
 			return;
 		}
-		onClosed.accept(remote);
+		// 回调带上自己：调用方据此按身份删除，避免误删同地址的新会话
+		onClosed.accept(this);
 	}
 
 	/**

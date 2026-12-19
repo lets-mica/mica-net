@@ -204,6 +204,7 @@ import org.slf4j.LoggerFactory;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -246,6 +247,11 @@ public class HttpMultiBodyDecoder {
 			while (step != Step.END) {
 				if (step == Step.BOUNDARY) {
 					String line = ByteBufferUtil.readLine(buffer, charset, HttpConfig.MAX_LENGTH_OF_BOUNDARY);
+					if (line == null) {
+						// 数据不完整（boundary 行没读完），不能继续往下走，
+						// 否则下面的循环会反复读到同一个不完整的行并无限追加
+						throw new TioDecodeException("multipart_form_data boundary 行不完整");
+					}
 					if (boundary.equals(line)) {
 						step = Step.HEADER;
 					} else if (endBoundary.equals(line)) {
@@ -260,6 +266,12 @@ public class HttpMultiBodyDecoder {
 					List<String> lines = new ArrayList<>(4);
 					while (true) {
 						String line = ByteBufferUtil.readLine(buffer, charset, HttpConfig.MAX_LENGTH_OF_MULTI_HEADER);
+						if (line == null) {
+							// part 头部没有以空行结束（数据被截断）。
+							// 这里必须退出：readLine 在没有行尾时返回 null 且不消费数据，
+							// 若继续循环会不断往 lines 里追加 null，内存无限增长直到 OOM。
+							throw new TioDecodeException("multipart_form_data part 头部不完整，未找到空行");
+						}
 						if ("".equals(line)) {
 							break;
 						}
@@ -298,47 +310,116 @@ public class HttpMultiBodyDecoder {
 	 */
 	public static Step parseBody(Header header, HttpRequest request, ByteBuffer buffer, String boundary, String endBoundary, HttpConfig httpConfig)
 		throws LengthOverflowException, TioDecodeException {
-		int initPosition = buffer.position();
 		Charset charset = request.getCharset();
 		int maxLengthOfMultiBody = httpConfig.getMaxLengthOfMultiBody();
 
 		while (buffer.hasRemaining()) {
-			int lineStartPos = buffer.position();
-			String line = ByteBufferUtil.readLine(buffer, charset, maxLengthOfMultiBody);
-			// 计算行的字节长度，避免 line.getBytes()
-			int lineByteLength = buffer.position() - lineStartPos - 2; // 减去 \r\n
-			boolean isEndBoundary = endBoundary.equals(line);
-			boolean isBoundary = boundary.equals(line);
-			if (isBoundary || isEndBoundary) {
-				int endIndex = buffer.position() - lineByteLength - 2 - 2;
-				int length = endIndex - initPosition;
-				int oriPos = buffer.position();
-				buffer.position(initPosition);
-				buffer.limit(endIndex);
-				byte[] dst = ByteBufferUtil.toArray(buffer);
-				buffer.position(oriPos);
-				String filename = header.getFilename();
-				// 该字段类型是file
-				if (filename != null) {
-					if (StrUtil.isNotBlank(filename)) { //
-						UploadFile uploadFile = new UploadFile();
-						uploadFile.setName(filename.replace("%", ""));
-						uploadFile.setData(dst);
-						uploadFile.setSize(dst.length);
-						request.addParam(header.getName(), uploadFile);
-					}
-				} else { //该字段是普通的key-value
-					request.addParam(header.getName(), new String(dst, request.getCharset()));
-				}
-				if (isEndBoundary) {
-					return Step.END;
-				} else {
-					return Step.HEADER;
-				}
+			// body 的结束位置由下一个 boundary 行决定，
+			// 因此必须在字节层面找 boundary，不能按行读：
+			// 文件内容是二进制，按字符集解码成 String 既会破坏字节、
+			// 又会在遇到超长无换行的二进制时误触发 maxLengthOfMultiBody 限制。
+			int bodyStart = buffer.position();
+			int lfIndex = indexOfBoundaryLine(buffer, boundary, maxLengthOfMultiBody);
+			if (lfIndex < 0) {
+				log.error("文件上传，未找到结束 boundary，协议不对");
+				throw new TioDecodeException("multipart_form_data 未找到结束 boundary");
 			}
+			// boundary 行之前是 CRLF（或 LF），它属于分隔符，不属于 body 内容
+			int bodyEnd = lfIndex;
+			if (bodyEnd > bodyStart && buffer.get(bodyEnd - 1) == '\r') {
+				bodyEnd--;
+			}
+			int bodyLength = bodyEnd - bodyStart;
+			if (bodyLength < 0) {
+				bodyLength = 0;
+			}
+			if (bodyLength > maxLengthOfMultiBody) {
+				throw new LengthOverflowException("multipart_form_data body 超长，最大允许 " + maxLengthOfMultiBody + " 字节，实际 " + bodyLength + " 字节");
+			}
+
+			byte[] dst = new byte[bodyLength];
+			int savedLimit = buffer.limit();
+			int savedPosition = buffer.position();
+			buffer.position(bodyStart);
+			buffer.limit(bodyEnd);
+			buffer.get(dst);
+			// 恢复缓冲区的原始状态
+			buffer.limit(savedLimit);
+			buffer.position(savedPosition);
+
+			String filename = header.getFilename();
+			// 该字段类型是file
+			if (filename != null) {
+				if (StrUtil.isNotBlank(filename)) { //
+					UploadFile uploadFile = new UploadFile();
+					uploadFile.setName(filename.replace("%", ""));
+					uploadFile.setData(dst);
+					uploadFile.setSize(dst.length);
+					request.addParam(header.getName(), uploadFile);
+				}
+			} else { //该字段是普通的key-value
+				request.addParam(header.getName(), new String(dst, charset));
+			}
+
+			// 消费 boundary 行：行首在换行符之后
+			buffer.position(lfIndex + 1);
+			String line = ByteBufferUtil.readLine(buffer, charset, HttpConfig.MAX_LENGTH_OF_BOUNDARY);
+			if (line == null) {
+				log.error("文件上传，boundary 行读取失败，协议不对");
+				throw new TioDecodeException("multipart_form_data boundary 行不完整");
+			}
+			if (endBoundary.equals(line)) {
+				return Step.END;
+			} else if (!boundary.equals(line)) {
+				log.error("文件上传，boundary 行不匹配，line:{}", line);
+				throw new TioDecodeException("multipart_form_data boundary 不匹配: " + line);
+			}
+			return Step.HEADER;
 		}
 		log.error("文件上传，协议不对，step is null");
 		throw new TioDecodeException("step is null");
+	}
+
+	/**
+	 * 在缓冲区里按字节查找 boundary 行，返回该行前面那个换行符（'\n'）的位置；找不到返回 -1。
+	 * <p>
+	 * boundary 行总是紧跟在换行符之后，因此找的是「'\n' + boundary」这个模式。
+	 * 调用方据此扣掉换行符（以及可选的 '\r'）得到 body 的真实结束位置。
+	 * </p>
+	 *
+	 * @param buffer              数据缓冲区
+	 * @param boundary            boundary 标识（形如 {@code --xxx}）
+	 * @param maxLengthOfMultiBody body 的最大长度，超出则视为非法
+	 * @return boundary 行前面换行符的位置；找不到返回 -1
+	 */
+	private static int indexOfBoundaryLine(ByteBuffer buffer, String boundary, int maxLengthOfMultiBody) {
+		byte[] boundaryBytes = boundary.getBytes(StandardCharsets.US_ASCII);
+		int limit = buffer.limit();
+		int start = buffer.position();
+		for (int i = start; i < limit; i++) {
+			if (buffer.get(i) != '\n') {
+				continue;
+			}
+			// 行首在 i+1 处
+			if (i + 1 + boundaryBytes.length > limit) {
+				return -1;
+			}
+			boolean matched = true;
+			for (int j = 0; j < boundaryBytes.length; j++) {
+				if (buffer.get(i + 1 + j) != boundaryBytes[j]) {
+					matched = false;
+					break;
+				}
+			}
+			if (matched) {
+				return i;
+			}
+			// 超出 body 长度上限仍未找到 boundary，视为非法请求
+			if (i - start > maxLengthOfMultiBody) {
+				return -1;
+			}
+		}
+		return -1;
 	}
 
 	/**

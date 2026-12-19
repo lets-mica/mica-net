@@ -334,6 +334,84 @@ class ProxyProtocolDecoderV2Test {
 	// ============ 辅助方法 ============
 
 	/**
+	 * PROXY v2 头后紧跟一个较大的 TLS ClientHello：
+	 * ClientHello 的头三个字节是 16 03 01/03，若实现把它误当成 TLV
+	 * （type=0x16、len=0x0301/0x0303），剩余字节足够时整段 ClientHello 会被吞掉，
+	 * 后续 TLS 握手必败。
+	 * <p>
+	 * 这里用 800 字节的 ClientHello，确保剩余长度超过 769，能真正触发误吞。
+	 */
+	@Test
+	void testV2PreParserPreservesLargeTlsClientHello() {
+		ByteBuffer proxy = buildV2Tcp4Header(
+			new byte[]{(byte) 192, (byte) 168, 0, 1},
+			new byte[]{(byte) 192, (byte) 168, 0, 11},
+			(short) 56324,
+			(short) 443
+		);
+		// 800 字节的 TLS ClientHello：16 03 01 + 长度 + 随机内容
+		byte[] clientHello = new byte[800];
+		clientHello[0] = 0x16;
+		clientHello[1] = 0x03;
+		clientHello[2] = 0x01;
+		clientHello[3] = 0x03;
+		clientHello[4] = (byte) ((clientHello.length - 5) >>> 8);
+		clientHello[5] = (byte) (clientHello.length - 5);
+		for (int i = 6; i < clientHello.length; i++) {
+			clientHello[i] = (byte) (i & 0xFF);
+		}
+
+		ByteBuffer combined = ByteBuffer.allocate(proxy.remaining() + clientHello.length);
+		combined.put(proxy);
+		combined.put(clientHello);
+		combined.flip();
+
+		TioServerConfig config = new TioServerConfig(new TestTioServerHandler(new FixedLengthCodec(8)), new DefaultTioServerListener());
+		ServerChannelContext context = new ServerChannelContext(config, "proxy-v2-large-tls-test");
+		ProxyProtocolDecoder.enableProxyProtocol(context);
+		ProxyProtocolDecoder.PreParser preParser = new ProxyProtocolDecoder.PreParser(context);
+		ProxyProtocolDecoder.ParseResult result = preParser.feed(combined);
+
+		Assertions.assertEquals(ProxyProtocolDecoder.ParseResult.State.PARSED, result.state);
+		Assertions.assertNotNull(result.data);
+		Assertions.assertEquals(clientHello.length, result.data.remaining(),
+			"PROXY v2 头之后的业务载荷必须完整保留，不能被误当 TLV 吞掉");
+		Assertions.assertEquals(0x16, result.data.get(result.data.position()) & 0xFF);
+	}
+
+	/**
+	 * PROXY v2 头后紧跟一个二进制业务帧（如 MQTT）：
+	 * 帧的第 2、3 字节若被当成 TLV 长度，同样会把业务数据吞掉。
+	 */
+	@Test
+	void testV2PreParserPreservesBinaryPayload() {
+		ByteBuffer proxy = buildV2Tcp4Header(
+			new byte[]{(byte) 192, (byte) 168, 0, 1},
+			new byte[]{(byte) 192, (byte) 168, 0, 11},
+			(short) 56324,
+			(short) 443
+		);
+		// 8 字节二进制首帧：01 00 05 H E L L O
+		byte[] payload = new byte[]{0x01, 0x00, 0x05, 'H', 'E', 'L', 'L', 'O'};
+
+		ByteBuffer combined = ByteBuffer.allocate(proxy.remaining() + payload.length);
+		combined.put(proxy);
+		combined.put(payload);
+		combined.flip();
+
+		TioServerConfig config = new TioServerConfig(new TestTioServerHandler(new FixedLengthCodec(8)), new DefaultTioServerListener());
+		ServerChannelContext context = new ServerChannelContext(config, "proxy-v2-binary-test");
+		ProxyProtocolDecoder.enableProxyProtocol(context);
+		ProxyProtocolDecoder.PreParser preParser = new ProxyProtocolDecoder.PreParser(context);
+		ProxyProtocolDecoder.ParseResult result = preParser.feed(combined);
+
+		Assertions.assertEquals(ProxyProtocolDecoder.ParseResult.State.PARSED, result.state);
+		Assertions.assertNotNull(result.data);
+		Assertions.assertEquals(payload.length, result.data.remaining(),
+			"PROXY v2 头之后的二进制业务帧必须完整保留");
+	}
+
+	/**
 	 * 构建 V2 TCP over IPv4 头
 	 */
 	private ByteBuffer buildV2Tcp4Header(byte[] srcAddr, byte[] dstAddr, short srcPort, short dstPort) {

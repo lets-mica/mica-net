@@ -256,34 +256,19 @@ public final class ProxyProtocolDecoder {
 		} else {
 			throw new TioDecodeException("invalid v2 proxy protocol command: " + cmd);
 		}
-		// 仅跳过规范 TLV；不可把 readableLength - totalLength 整段 skip（同一 read 里 PROXY 后常紧跟 TLS ClientHello）
-		skipV2Tlvs(buffer);
+		// PROXY v2 规范 §2.2：固定头里的 2 字节长度（addrLen）已涵盖
+		// 「地址块 + 全部可选 TLV」的总长度。上面两个分支已按这个长度精确跳过，
+		// 此处的缓冲区位置必然正好指向业务载荷的第 1 个字节。
+		//
+		// 这里绝不能再跳一次 TLV：业务载荷的首字节会被当成 TLV 的 type，
+		// 紧随其后的两个字节被当成 TLV 长度——TLS ClientHello 的 "16 03 01"
+		// 会被误读成 "type=0x16, len=0x0301"，整段 ClientHello 被当作 TLV 吞掉。
 		// 移除代理协议标记
 		removeProxyProtocol(context);
 		if (cmd == V2_CMD_PROXY) {
 			applyMessage(context, message);
 		}
 		return ParseResult.parsed(buffer.position() - startPos);
-	}
-
-	/**
-	 * 按 PROXY v2 规范跳过可选 TLV（type 1B + length 2B + value）。
-	 * <p>
-	 * 无 TLV 时（HAProxy 默认）立即停止，buffer 指向业务载荷（如 {@code 16 03 03} ClientHello）。
-	 * 若后续字节不是合法 TLV（长度超出剩余），同样停止，避免误吞 TLS 数据。
-	 * </p>
-	 */
-	private static void skipV2Tlvs(ByteBuffer buffer) {
-		while (buffer.remaining() >= 3) {
-			int tlvStart = buffer.position();
-			buffer.get();
-			int tlvLen = ByteBufferUtil.readUnsignedShortBE(buffer);
-			if (buffer.remaining() < tlvLen) {
-				buffer.position(tlvStart);
-				return;
-			}
-			ByteBufferUtil.skipBytes(buffer, tlvLen);
-		}
 	}
 
 	/**

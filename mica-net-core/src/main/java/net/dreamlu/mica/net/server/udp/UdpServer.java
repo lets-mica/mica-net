@@ -214,7 +214,7 @@ public class UdpServer implements Closeable, Runnable {
 			remoteAddr,
 			running,
 			this::offerSend,
-			peerChannels::remove
+			this::onPeerClosed
 		);
 		UdpServerChannel raced = peerChannels.putIfAbsent(remoteAddr, created);
 		if (raced != null) {
@@ -233,6 +233,20 @@ public class UdpServer implements Closeable, Runnable {
 			return false;
 		}
 		return sendQueue.offer(datagram);
+	}
+
+	/**
+	 * 对端会话关闭时的清理：只移除它自己。
+	 * <p>
+	 * 同一个对端地址在空闲淘汰后可能已经换成了新会话（旧的会话对象还在业务手里，
+	 * 稍后才会真正关闭）。此时若按地址无条件删除，就会把新会话一起删掉，
+	 * 该地址后续的数据再也找不到会话承接。
+	 * </p>
+	 *
+	 * @param channel 关闭的会话
+	 */
+	private void onPeerClosed(UdpServerChannel channel) {
+		peerChannels.remove(channel.remoteAddress(), channel);
 	}
 
 	private void sendLoop() {

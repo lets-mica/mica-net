@@ -25,6 +25,10 @@ final class Writer<E> extends Mapped {
 	private final long mds;
 	private final ReentrantLock lock = new ReentrantLock();
 	private final Condition condition;
+	/**
+	 * 队列是否已关闭。
+	 */
+	private volatile boolean closed = false;
 	long dataIdx;
 	long offsetIdx;
 	private OffsetFile offset;
@@ -51,13 +55,20 @@ final class Writer<E> extends Mapped {
 			throw new NullPointerException("文件队列数据不能为空！");
 		}
 		byte[] bytes = mapper.apply(element);
-		if (bytes.length > mds) {
-			throw new IllegalArgumentException("数据超长, max: " + mds + ", cur: " + bytes.length);
-		}
+		// 长度校验统一放在 write(byte[]) 里，避免两个写入口的校验规则不一致
 		this.write(bytes);
 	}
 
 	void write(byte[] bytes) {
+		if (bytes == null) {
+			throw new NullPointerException("文件队列数据不能为空！");
+		}
+		if (bytes.length > mds) {
+			// 写入侧拦截超长数据，保证「写进去的记录一定读得出来」这个不变量。
+			// 否则读端会因为长度越界抛错，而越界记录还可能把后续记录的边界全部带偏，
+			// 队列数据将不可恢复地损坏。
+			throw new IllegalArgumentException("数据超长, max: " + mds + ", cur: " + bytes.length);
+		}
 		lock.lock();
 		try {
 			writeData(bytes);
@@ -69,7 +80,8 @@ final class Writer<E> extends Mapped {
 
 	private void writeData(byte[] bytes) {
 		if (data == null) {
-			return; // 停服释放锁时，线程进入本方法后data为空，将导致异常
+			// 队列已关闭：这里不能静默丢弃，否则调用方以为写入成功，数据却凭空消失
+			throw new IllegalStateException("文件队列已关闭");
 		}
 		long inc = offsetIdx + bytes.length; // 偏移量增加
 		if (inc > maxOffsetIdx) {
@@ -172,6 +184,10 @@ final class Writer<E> extends Mapped {
 	void waiting() throws InterruptedException {
 		lock.lock();
 		try {
+			if (closed) {
+				// 队列已关闭，等待没有意义，直接抛异常让调用方感知
+				throw new IllegalStateException("文件队列已关闭");
+			}
 			boolean interrupted = Thread.interrupted();
 			try {
 				condition.await();
@@ -192,13 +208,36 @@ final class Writer<E> extends Mapped {
 	public void close() throws IOException {
 		lock.lock();
 		try {
-			super.close();
-			data.close();
-			data = null;
-			offset.close();
-			offset = null;
+			if (closed) {
+				return; // 重复关闭直接返回，close 必须幂等
+			}
+			closed = true;
+			// 唤醒等待中的读线程，让它感知队列已关闭，而不是一直挂着等数据
+			condition.signalAll();
+			try {
+				super.close();
+			} finally {
+				closeResource(data);
+				data = null;
+				closeResource(offset);
+				offset = null;
+			}
 		} finally {
 			lock.unlock();
+		}
+	}
+
+	/**
+	 * 关闭底层映射文件，异常只记录不抛出，避免掩盖真正的关闭原因。
+	 */
+	private void closeResource(Mapped resource) {
+		if (resource == null) {
+			return;
+		}
+		try {
+			resource.close();
+		} catch (IOException e) {
+			log.error("关闭文件映射资源异常", e);
 		}
 	}
 }

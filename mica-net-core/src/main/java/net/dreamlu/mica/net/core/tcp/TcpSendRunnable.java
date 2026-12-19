@@ -85,10 +85,21 @@ public class TcpSendRunnable extends AbstractSendRunnable {
 			return;
 		}
 
+		// 抢写状态必须早于 SSL 加密：
+		// SSLEngine.wrap() 会消费 TLS 记录序号，密文一旦生成就必须按顺序写出去。
+		// 若先加密再抢占，抢占失败时密文被丢弃、明文重新入队，
+		// 下次加密会用跳号的序号，对端解密必然报 bad_record_mac。
+		if (!tryStartWriting()) {
+			// 此刻尚未加密，重新入队是安全的
+			requeueOnWriteConflict(result.packets);
+			return;
+		}
+
 		// SSL 加密（如果需要，会合并为单个 ByteBuffer）
 		ByteBuffer[] finalBuffers = encryptBatchIfNeeded(result.byteBuffers, isSsl, result.needSslEncrypted);
 		if (finalBuffers == null) {
 			// 加密失败，已在方法内关闭连接；这批包没发出去，通知发送方
+			finishWriting();
 			notifySendFailed(result.packets);
 			return;
 		}
@@ -126,9 +137,21 @@ public class TcpSendRunnable extends AbstractSendRunnable {
 		if (deferIfSslHandshakeNotCompleted(packet)) {
 			return true;
 		}
+
+		// 抢写状态必须早于 SSL 加密：
+		// SSLEngine.wrap() 会消费 TLS 记录序号并产出密文，密文一旦生成就必须写出去。
+		// 若先加密再抢占，抢占失败时密文被丢弃（明文重新入队），
+		// 下次加密会用跳号的序号，对端解密报 bad_record_mac（AEADBadTagException）。
+		if (!tryStartWriting()) {
+			// 此刻尚未加密，明文包重新入队是安全的
+			requeueOnWriteConflict(packet);
+			return true;
+		}
+
 		ByteBuffer byteBuffer = getByteBuffer(packet);
 		if (byteBuffer == null) {
 			// 编码失败，已在 getByteBuffer 内通知发送方
+			finishWriting();
 			return false;
 		}
 
@@ -136,6 +159,7 @@ public class TcpSendRunnable extends AbstractSendRunnable {
 		byteBuffer = encryptIfNeeded(byteBuffer, packet, isSsl);
 		if (byteBuffer == null) {
 			// 加密失败，连接已被关闭，这个包没发出去，通知发送方
+			finishWriting();
 			notifySendFailed(packet);
 			return false;
 		}
@@ -145,24 +169,26 @@ public class TcpSendRunnable extends AbstractSendRunnable {
 		return true;
 	}
 
+	/**
+	 * 发起写操作。
+	 * <p>
+	 * 调用前必须已持有写状态（{@link #tryStartWriting()} 抢占成功），
+	 * 否则并发写会撞上 {@code WritePendingException}。
+	 * </p>
+	 */
 	@Override
 	protected void sendByteBuffer(ByteBuffer byteBuffer, Object packets) {
 		if (byteBuffer == null) {
 			log.error("{}, byteBuffer is null", channelContext);
+			finishWriting();
 			notifySendFailed(packets);
 			return;
 		}
 		if (!TioUtils.checkBeforeIO(channelContext)) {
 			// 连接已在关闭中，这个包发不出去了，通知发送方，
 			// 否则等待发送完成的业务方只能空耗到超时
+			finishWriting();
 			notifySendFailed(packets);
-			return;
-		}
-		// 抢占写状态再发起写：write() 不允许并发，AIO 在已有未完成写时会抛 WritePendingException。
-		// 抢不到说明有写在途（框架的上一批，或关闭流程正在直写 close_notify），此时不能写，
-		// 把包放回队列，由在途写的完成回调（onWriteCompleted）继续调度。
-		if (!writing.compareAndSet(false, true)) {
-			requeueOnWriteConflict(packets);
 			return;
 		}
 		try {
@@ -175,7 +201,10 @@ public class TcpSendRunnable extends AbstractSendRunnable {
 				writeCompletionVo, channelContext.writeCompletionHandler);
 		} catch (Exception e) {
 			// 发送失败，恢复状态
-			writing.set(false);
+			finishWriting();
+			// 写失败时包没发出去，必须通知发送方，
+			// 否则等待发送完成的业务方（如 bSend）只能空耗到 10s 超时
+			notifySendFailed(packets);
 			log.error("{}, TCP 异步写入失败", channelContext, e);
 		}
 	}
@@ -193,6 +222,10 @@ public class TcpSendRunnable extends AbstractSendRunnable {
 	 * 或 SSL 握手记录）自己发起的，要么是关闭流程正在直写 close_notify。
 	 * 前者本来就没有 FIFO 保证（多个线程并发直发谁先谁不定），
 	 * 后者连接本来就要关了，顺序无所谓。
+	 * </p>
+	 * <p>
+	 * <b>注意</b>：调用本方法时包尚未经过 SSL 加密（或加密失败已回滚），
+	 * 重新入队后再次发送会用新的 TLS 序号，不会造成序号跳号。
 	 * </p>
 	 *
 	 * @param packets 单个 {@link Packet} 或 {@code List<Packet>}
@@ -214,6 +247,13 @@ public class TcpSendRunnable extends AbstractSendRunnable {
 			}
 		}
 		log.debug("{}, 有写在途，未发出的包已重新入队: {}", channelContext, packets);
+		// 唤醒兜底：入队与在途写结束可能刚好交错——
+		// 若在途写的完成回调先执行完并看到队列为空，就不会触发 resumeSend，
+		// 这里重新入队的包会一直滞留到下一次业务发送。
+		// 因此入队后检查一次写状态，已经空闲就立即重新调度。
+		if (!writing.get()) {
+			resumeSend();
+		}
 	}
 
 	/**
@@ -278,25 +318,26 @@ public class TcpSendRunnable extends AbstractSendRunnable {
 	 * <p>
 	 * 对于多个 ByteBuffer，直接使用 AsynchronousSocketChannel.write(ByteBuffer[], ...)
 	 * 让 OS 内核进行分散聚集写入，无需预先合并，避免内存拷贝。
+	 * </p>
+	 * <p>
+	 * 调用前必须已持有写状态（{@link #tryStartWriting()} 抢占成功）。
+	 * </p>
 	 */
 	protected void sendByteBuffers(ByteBuffer[] byteBuffers, Object packets) {
 		if (byteBuffers == null || byteBuffers.length == 0) {
 			log.error("{}, byteBuffers is null or empty", channelContext);
+			finishWriting();
 			notifySendFailed(packets);
 			return;
 		}
 
 		if (!TioUtils.checkBeforeIO(channelContext)) {
 			// 连接已在关闭中，这批包发不出去了，通知发送方
+			finishWriting();
 			notifySendFailed(packets);
 			return;
 		}
 
-		// 同 sendByteBuffer：先 CAS 抢占写状态，抢不到就把整批包放回队列
-		if (!writing.compareAndSet(false, true)) {
-			requeueOnWriteConflict(packets);
-			return;
-		}
 		try {
 			// 统一走 scatter-write 路径，单个 buffer 也包装为数组
 			WriteCompletionVo writeCompletionVo = new WriteCompletionVo(byteBuffers, packets);
@@ -306,7 +347,9 @@ public class TcpSendRunnable extends AbstractSendRunnable {
 				writeCompletionVo, channelContext.writeCompletionHandler);
 		} catch (Exception e) {
 			// 发送失败，恢复状态
-			writing.set(false);
+			finishWriting();
+			// 写失败时包没发出去，必须通知发送方，否则等待发送完成的业务方只能空耗到超时
+			notifySendFailed(packets);
 			log.error("{}, TCP 批量发送失败", channelContext, e);
 		}
 	}

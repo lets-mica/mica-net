@@ -8,6 +8,40 @@ package net.dreamlu.mica.net.http.common.router;
 class PathUtils {
 
 	/**
+	 * 规范化请求路径：合并连续的 {@code /}、去掉末尾多余的 {@code /}。
+	 * <p>
+	 * 路由匹配与过滤器匹配必须基于同一份规范化路径，否则两者视图分裂，
+	 * 攻击者可用 {@code //api/admin/users} 这类等价路径命中路由却跳过鉴权过滤器。
+	 * </p>
+	 *
+	 * @param path 原始路径，如 "//api//admin/users/"
+	 * @return 规范化后的路径，如 "/api/admin/users"；入参为空时返回 "/"
+	 */
+	static String normalizePath(String path) {
+		if (path == null || path.isEmpty()) {
+			return "/";
+		}
+		int len = path.length();
+		StringBuilder sb = new StringBuilder(len);
+		for (int i = 0; i < len; i++) {
+			char c = path.charAt(i);
+			if (c == '/') {
+				// 连续的 '/' 只保留一个
+				if (sb.length() == 0 || sb.charAt(sb.length() - 1) != '/') {
+					sb.append(c);
+				}
+			} else {
+				sb.append(c);
+			}
+		}
+		// 去掉末尾的 '/'，但根路径 "/" 本身保留
+		while (sb.length() > 1 && sb.charAt(sb.length() - 1) == '/') {
+			sb.setLength(sb.length() - 1);
+		}
+		return sb.toString();
+	}
+
+	/**
 	 * 将路径按 '/' 分割为段数组，避免 String.split 的正则开销
 	 *
 	 * @param path 路径，如 "/api/v1/user"

@@ -200,6 +200,10 @@ public abstract class ChannelContext extends MapPropSupport implements NetChanne
 	public void resetForReconnect() {
 		this.sslHandler = null;
 		this.sslHandshakeStarted = false;
+		// 新连接的帧长与旧连接无关：残留的 packetNeededLength 是旧连接解包时定下的门槛，
+		// 沿用到新连接上会让新连接发来的短帧因「不够旧门槛长度」被判成半包，
+		// 必须等后续更多数据才解包，首条消息被压住。
+		this.packetNeededLength = null;
 		this.readCompletionHandler.resetProxyProtocolState();
 		setUpSSL();
 	}

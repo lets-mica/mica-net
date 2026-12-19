@@ -321,8 +321,11 @@ public abstract class AbstractSendRunnable extends AbstractQueueRunnable<Packet>
 		List<Packet> packets = new ArrayList<>(INITIAL_BATCH_CAPACITY);
 		List<ByteBuffer> byteBuffers = new ArrayList<>(INITIAL_BATCH_CAPACITY);
 		int allBytebufferCapacity = 0;
-		boolean sslEncrypted = isSsl && firstPacket != null && firstPacket.isSslEncrypted();
-		boolean needSslEncrypted = isSsl && !sslEncrypted;
+		// 批内的加密状态必须由「第一个成功编码的包」决定：
+		// 首包可能编码失败被跳过（见下方 continue），它的加密标记未必与实际入批的包一致，
+		// 若沿用首包的标记会把已加密的包再加密一次（明文漏加密/密文被二次加密）。
+		Boolean sslEncrypted = null;
+		boolean needSslEncrypted = false;
 
 		while (packet != null) {
 			ByteBuffer byteBuffer = getByteBuffer(packet);
@@ -331,6 +334,12 @@ public abstract class AbstractSendRunnable extends AbstractQueueRunnable<Packet>
 				// 编码失败的包已在 getByteBuffer 内通知发送方，跳过它继续取下一个
 				packet = msgQueue.poll();
 				continue;
+			}
+
+			if (sslEncrypted == null) {
+				// 第一个成功编码的包决定本批的加密状态
+				sslEncrypted = packet.isSslEncrypted();
+				needSslEncrypted = isSsl && !sslEncrypted;
 			}
 
 			packets.add(packet);

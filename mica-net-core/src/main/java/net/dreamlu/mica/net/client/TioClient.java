@@ -194,7 +194,10 @@
 package net.dreamlu.mica.net.client;
 
 import net.dreamlu.mica.net.client.task.ClientHeartbeatTask;
+import net.dreamlu.mica.net.core.ChannelContext;
+import net.dreamlu.mica.net.core.ChannelContext.CloseCode;
 import net.dreamlu.mica.net.core.Node;
+import net.dreamlu.mica.net.core.Tio;
 import net.dreamlu.mica.net.utils.thread.ThreadUtils;
 import net.dreamlu.mica.net.utils.hutool.StrUtil;
 import net.dreamlu.mica.net.utils.timer.DefaultTimerTaskService;
@@ -211,6 +214,7 @@ import java.nio.channels.AsynchronousSocketChannel;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * @author tanyaowu
@@ -237,6 +241,14 @@ public class TioClient {
 	 */
 	private final boolean taskServiceOwner;
 	private final AsynchronousChannelGroup channelGroup;
+	/**
+	 * 是否已经停止过，用于让 {@link #stop()} 幂等
+	 */
+	private final AtomicBoolean stopped = new AtomicBoolean(false);
+	/**
+	 * 首次 {@link #stop()} 的结果，重复调用时原样返回
+	 */
+	private volatile boolean stopResult = true;
 
 	/**
 	 * @param tioClientConfig TioClientConfig
@@ -563,6 +575,10 @@ public class TioClient {
 	 * @return boolean
 	 */
 	public boolean stop() {
+		// 幂等：重复 stop 不再重复释放资源，直接返回首次的结果
+		if (!stopped.compareAndSet(false, true)) {
+			return stopResult;
+		}
 		// 只停自己创建的时间轮：外部传入的实例可能被共享，停掉会误伤其他客户端
 		if (this.taskService != null && this.taskServiceOwner) {
 			this.taskService.stop();
@@ -572,16 +588,50 @@ public class TioClient {
 		}
 		// 删除实例
 		clientConfig.remove();
+		// 先标记停止：关闭连接时不要再触发重连
 		clientConfig.setStopped(true);
+		// 关闭活动连接：stop 返回后不应还有打开的通道（fd 泄漏、连接残留）
+		closeActiveChannels();
 		int shutdownTimeoutSec = clientConfig.getShutdownTimeoutSec();
 		boolean groupRet = ThreadUtils.shutdownExecutor(clientConfig.groupExecutor, shutdownTimeoutSec, "groupExecutor");
 		boolean tioRet = ThreadUtils.shutdownExecutor(clientConfig.tioExecutor, shutdownTimeoutSec, "tioExecutor");
 		boolean ret = groupRet && tioRet;
+		stopResult = ret;
 		// 将对象重置为 null
 		clientConfig.groupExecutor = null;
 		clientConfig.tioExecutor = null;
 		log.info("client resource has released ret:{}", ret);
 		return ret;
+	}
+
+	/**
+	 * 关闭活动连接。
+	 * <p>
+	 * stop 的语义是「这个客户端彻底停掉」：返回后不应还有打开的 TCP 通道，
+	 * 否则会残留 fd 与连接。仅仅把记录从全局集合里摘掉并不算关闭，
+	 * 必须真正关掉 socket，并走一遍正常的关闭回调（维护连接集合、通知业务）。
+	 * </p>
+	 * <p>
+	 * 关闭动作是异步投递到关闭队列的：这里既不持有锁，也不等待关闭回调执行完，
+	 * 等待会与关闭回调互相等待，形成死锁。
+	 * </p>
+	 */
+	private void closeActiveChannels() {
+		// 先走正常关闭流程：关 socket、投递关闭任务（此时线程池还在，关闭任务能被执行）
+		for (ChannelContext channelContext : clientConfig.connections) {
+			try {
+				Tio.close(channelContext, null, "客户端停止", true, false, CloseCode.OTHER_ERROR);
+			} catch (Throwable e) {
+				log.error(e.getMessage(), e);
+			}
+		}
+		try {
+			// channelGroup 里可能还有没登记到连接集合的通道（比如正在连接的），
+			// 一并关掉，同时阻止后续再从 group 里开新通道
+			channelGroup.shutdownNow();
+		} catch (Exception e) {
+			log.error("channelGroup.shutdownNow()时报错", e);
+		}
 	}
 
 }
