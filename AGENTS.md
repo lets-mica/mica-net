@@ -4,7 +4,7 @@
 
 ## 项目概述
 
-mica-net 是基于 t-io 简化而来的 Java 网络通信框架，使用 Java NIO `AsynchronousSocketChannel` 实现异步非阻塞网络通信。最低编译目标为 **Java 1.8**，默认 Maven 多模块工程（`<revision>2.0.17-SNAPSHOT</revision>`）。自 mica-net 2.0.0 起包名从 `org.tio` 迁移为 `net.dreamlu.mica.net.*`。
+mica-net 是基于 t-io 简化而来的 Java 网络通信框架，使用 Java NIO `AsynchronousSocketChannel` 实现异步非阻塞网络通信。最低编译目标为 **Java 1.8**，默认 Maven 多模块工程（`<revision>2.0.19</revision>`）。自 mica-net 2.0.0 起包名从 `org.tio` 迁移为 `net.dreamlu.mica.net.*`。
 
 核心能力：TCP/UDP 通信、HTTP/HTTPS、WebSocket、SSE、`Model Context Protocol (MCP)` 服务端、PROXY protocol V1/V2、SSL/TLS（双向认证、PKCS12）、节点集群与心跳。
 
