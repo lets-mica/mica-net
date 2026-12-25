@@ -110,6 +110,9 @@ public class ClientNodesLeakTest {
 
 		ChannelContext ctx = config.connections.iterator().next();
 		WeakReference<ChannelContext> ref = new WeakReference<>(ctx);
+		// connections 注册早于 clientNode 初始化，等待其赋值完成，避免拿到 null
+		java.lang.ref.WeakReference<ChannelContext> initRef = new java.lang.ref.WeakReference<>(ctx);
+		waitFor(() -> initRef.get() != null && initRef.get().getClientNode() != null, 5000);
 		String clientIp = ctx.getClientNode().getIp();
 		int clientPort = ctx.getClientNode().getPort();
 
@@ -150,6 +153,8 @@ public class ClientNodesLeakTest {
 		waitFor(() -> config.connections.size() == 1, 5000);
 
 		ChannelContext ctx = config.connections.iterator().next();
+		// connections 注册早于 clientNode 初始化，等待其赋值完成，避免拿到 null
+		waitFor(() -> ctx.getClientNode() != null, 5000);
 		String clientIp = ctx.getClientNode().getIp();
 		int clientPort = ctx.getClientNode().getPort();
 
